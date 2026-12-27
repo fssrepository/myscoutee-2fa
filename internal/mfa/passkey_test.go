@@ -93,33 +93,47 @@ func TestWebAuthnRegistrationAndAuthentication(t *testing.T) {
 	}
 	defer reopened.Close()
 	s.Store = reopened
-	code, begin = call(t, s, "POST", "/v1/users/alice/passkeys/authenticate/begin", nil, true, "")
-	requireStatus(t, 200, code, begin)
-	options = begin["options"].(map[string]any)["publicKey"].(map[string]any)
-	challenge = options["challenge"].(string)
-	assertionData := append([]byte{}, rpHash[:]...)
-	assertionData = append(assertionData, 0x05, 0, 0, 0, 1)
-	client := clientData(t, "webauthn.get", challenge)
-	clientHash := sha256.Sum256(client)
-	signed := append(append([]byte{}, assertionData...), clientHash[:]...)
-	digest := sha256.Sum256(signed)
-	signature, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
-	if err != nil {
-		t.Fatal(err)
+	authenticate := func(counter byte) (string, map[string]any) {
+		t.Helper()
+		code, begin := call(t, s, "POST", "/v1/users/alice/passkeys/authenticate/begin", nil, true, "")
+		requireStatus(t, 200, code, begin)
+		options := begin["options"].(map[string]any)["publicKey"].(map[string]any)
+		challenge := options["challenge"].(string)
+		assertionData := append([]byte{}, rpHash[:]...)
+		assertionData = append(assertionData, 0x05, 0, 0, 0, counter)
+		client := clientData(t, "webauthn.get", challenge)
+		clientHash := sha256.Sum256(client)
+		signed := append(append([]byte{}, assertionData...), clientHash[:]...)
+		digest := sha256.Sum256(signed)
+		signature, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertion := map[string]any{"id": encoded(credentialID), "rawId": encoded(credentialID), "type": "public-key", "response": map[string]any{"clientDataJSON": encoded(client), "authenticatorData": encoded(assertionData), "signature": encoded(signature), "userHandle": nil}}
+		return begin["ceremony_id"].(string), assertion
 	}
-	assertion := map[string]any{"id": encoded(credentialID), "rawId": encoded(credentialID), "type": "public-key", "response": map[string]any{"clientDataJSON": encoded(client), "authenticatorData": encoded(assertionData), "signature": encoded(signature), "userHandle": nil}}
-	code, result = credentialRequest(t, s, "/v1/users/alice/passkeys/authenticate/finish", begin["ceremony_id"].(string), assertion)
+	ceremony, assertion := authenticate(1)
+	code, result = credentialRequest(t, s, "/v1/users/alice/passkeys/authenticate/finish", ceremony, assertion)
 	requireStatus(t, 200, code, result)
 	if result["valid"] != true {
 		t.Fatal("valid passkey assertion failed")
 	}
-	code, result = credentialRequest(t, s, "/v1/users/alice/passkeys/authenticate/finish", begin["ceremony_id"].(string), assertion)
+	code, result = credentialRequest(t, s, "/v1/users/alice/passkeys/authenticate/finish", ceremony, assertion)
 	requireStatus(t, http.StatusBadRequest, code, result)
 	code, begin = call(t, s, "POST", "/v1/users/alice/passkeys/authenticate/begin", nil, true, "")
 	requireStatus(t, 200, code, begin)
 	// The old signed challenge must not be accepted by a new ceremony.
 	code, result = credentialRequest(t, s, "/v1/users/alice/passkeys/authenticate/finish", begin["ceremony_id"].(string), assertion)
 	requireStatus(t, http.StatusBadRequest, code, result)
+	// A new ceremony must also advance the authenticator's stored counter.
+	id, unchanged := authenticate(1)
+	code, result = credentialRequest(t, s, "/v1/users/alice/passkeys/authenticate/finish", id, unchanged)
+	requireStatus(t, http.StatusForbidden, code, result)
+	failWrite(t, s, "UPDATE ON credentials", false)
+	id, advanced := authenticate(2)
+	code, result = credentialRequest(t, s, "/v1/users/alice/passkeys/authenticate/finish", id, advanced)
+	requireStatus(t, http.StatusInternalServerError, code, result)
+	execFixture(t, s, "DROP TRIGGER fail_write")
 	code, result = call(t, s, "POST", "/v1/users/alice/recovery-codes/rotate", nil, true, "")
 	requireStatus(t, 200, code, result)
 	recovery := result["recovery_codes"].([]any)[0].(string)

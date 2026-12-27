@@ -3,7 +3,6 @@ package mfa
 import (
 	"bytes"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"embed"
 	"encoding/base64"
@@ -57,15 +56,10 @@ func (s *Server) demoSignature(payload string) []byte {
 	return mac.Sum(nil)
 }
 
-func (s *Server) setDemoSession(w http.ResponseWriter) error {
-	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err != nil {
-		return err
-	}
-	payload := strconv.FormatInt(s.now().Add(time.Hour).Unix(), 10) + ":" + base64.RawURLEncoding.EncodeToString(nonce)
+func (s *Server) setDemoSession(w http.ResponseWriter) {
+	payload := strconv.FormatInt(s.now().Add(time.Hour).Unix(), 10) + ":" + randomID(16)
 	value := base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + base64.RawURLEncoding.EncodeToString(s.demoSignature(payload))
 	http.SetCookie(w, &http.Cookie{Name: demoCookieName, Value: value, Path: "/v1", MaxAge: 3600, HttpOnly: true, Secure: strings.HasPrefix(s.config.RPOrigin, "https://"), SameSite: http.SameSiteStrictMode})
-	return nil
 }
 
 func (s *Server) validDemoSession(r *http.Request) bool {
@@ -105,10 +99,7 @@ func (s *Server) serveDemo(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusForbidden, "demo origin denied")
 		return
 	}
-	if err := s.setDemoSession(w); err != nil {
-		problem(w, http.StatusInternalServerError, "demo session unavailable")
-		return
-	}
+	s.setDemoSession(w)
 	b, _ := web.ReadFile("web/index.html")
 	oidcSection := []byte(`<article class="method-card"><div class="card-title"><span class="method-icon">OIDC</span><div><h3>OpenID Connect</h3><p>Authorization code with PKCE, state, and nonce.</p></div></div><p>Sign in with the local Keycloak test account. The result shows the verified provider identity.</p><a class="button" href="/lab/oidc/start">Try OIDC sign-in</a></article>`)
 	if s.config.OIDCIssuer == "" {

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -35,10 +36,16 @@ func (u user) WebAuthnName() string                       { return u.ID }
 func (u user) WebAuthnDisplayName() string                { return u.ID }
 func (u user) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
 
-func OpenStore(path string, key []byte) (*Store, error) {
-	if len(key) != 32 {
+func storeCipher(key []byte) (cipher.AEAD, error) {
+	// NewCipher also accepts 16- and 24-byte keys. This store requires exactly 32.
+	block, err := aes.NewCipher(key)
+	if err != nil || len(key) != 32 {
 		return nil, errors.New("MFA_ENCRYPTION_KEY must decode to exactly 32 bytes")
 	}
+	return cipher.NewGCM(block)
+}
+
+func openStoreFile(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
@@ -47,15 +54,15 @@ func OpenStore(path string, key []byte) (*Store, error) {
 		return nil, err
 	}
 	file.Close()
-	block, err := aes.NewCipher(key)
+	return sql.Open("sqlite", path)
+}
+
+func OpenStore(path string, key []byte) (*Store, error) {
+	aead, err := storeCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	db, err := sql.Open("sqlite", path)
+	db, err := openStoreFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -79,10 +86,8 @@ func OpenStore(path string, key []byte) (*Store, error) {
 	var sentinel []byte
 	err = db.QueryRow(`SELECT v FROM meta WHERE k='key_check'`).Scan(&sentinel)
 	if errors.Is(err, sql.ErrNoRows) {
-		sentinel, err = s.seal([]byte("myscoutee-2fa"))
-		if err == nil {
-			_, err = db.Exec(`INSERT INTO meta(k,v) VALUES('key_check',?)`, sentinel)
-		}
+		sentinel = s.seal([]byte("myscoutee-2fa"))
+		_, err = db.Exec(`INSERT INTO meta(k,v) VALUES('key_check',?)`, sentinel)
 	} else if err == nil {
 		var plain []byte
 		plain, err = s.open(sentinel)
@@ -97,12 +102,10 @@ func OpenStore(path string, key []byte) (*Store, error) {
 	return s, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
-func (s *Store) seal(plain []byte) ([]byte, error) {
+func (s *Store) seal(plain []byte) []byte {
 	nonce := make([]byte, s.aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
-	}
-	return s.aead.Seal(nonce, nonce, plain, nil), nil
+	rand.Read(nonce)
+	return s.aead.Seal(nonce, nonce, plain, nil)
 }
 func (s *Store) open(value []byte) ([]byte, error) {
 	n := s.aead.NonceSize()
@@ -111,18 +114,14 @@ func (s *Store) open(value []byte) ([]byte, error) {
 	}
 	return s.aead.Open(nil, value[:n], value[n:], nil)
 }
-func randomID(n int) (string, error) {
+func randomID(n int) string {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(b), nil
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
 }
 func (s *Store) ensureUser(ctx context.Context, id string) (user, error) {
 	h := make([]byte, 32)
-	if _, err := rand.Read(h); err != nil {
-		return user{}, err
-	}
+	rand.Read(h)
 	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO users(id,handle) VALUES(?,?)`, id, h); err != nil {
 		return user{}, err
 	}
@@ -139,26 +138,38 @@ func (s *Store) loadUser(ctx context.Context, id string) (user, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var b []byte
 		var c webauthn.Credential
-		if err := rows.Scan(&b); err != nil {
-			return user{}, err
-		}
-		if err := json.Unmarshal(b, &c); err != nil {
+		if err := rows.Scan(webAuthnJSON{&c}); err != nil {
 			return user{}, err
 		}
 		u.Credentials = append(u.Credentials, c)
 	}
 	return u, rows.Err()
 }
-func (s *Store) saveCredential(ctx context.Context, id string, c *webauthn.Credential, registration bool) error {
-	b, err := json.Marshal(c)
-	if err != nil {
-		return err
+
+// SQLite stores the WebAuthn records as JSON blobs. Older records can also
+// be returned as text. Reject other storage types before using a credential.
+type webAuthnJSON struct{ value any }
+
+func (j webAuthnJSON) Value() (driver.Value, error) {
+	return json.Marshal(j.value)
+}
+func (j webAuthnJSON) Scan(src any) error {
+	switch data := src.(type) {
+	case []byte:
+		return json.Unmarshal(data, j.value)
+	case string:
+		return json.Unmarshal([]byte(data), j.value)
+	default:
+		return fmt.Errorf("invalid WebAuthn storage type %T", src)
 	}
+}
+
+func (s *Store) saveCredential(ctx context.Context, id string, c *webauthn.Credential, registration bool) error {
+	b := webAuthnJSON{c}
 	credentialID := base64.RawURLEncoding.EncodeToString(c.ID)
 	if registration {
-		_, err = s.db.ExecContext(ctx, `INSERT INTO credentials(id,user_id,value,created_at) VALUES(?,?,?,?)`, credentialID, id, b, time.Now().Unix())
+		_, err := s.db.ExecContext(ctx, `INSERT INTO credentials(id,user_id,value,created_at) VALUES(?,?,?,?)`, credentialID, id, b, time.Now().Unix())
 		return err
 	}
 	result, err := s.db.ExecContext(ctx, `UPDATE credentials SET value=? WHERE id=? AND user_id=?`, b, credentialID, id)
@@ -175,11 +186,7 @@ func (s *Store) saveCredential(ctx context.Context, id string, c *webauthn.Crede
 	return nil
 }
 func (s *Store) saveCeremony(ctx context.Context, id, uid, kind string, session *webauthn.SessionData) error {
-	b, err := json.Marshal(session)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO ceremonies(id,user_id,kind,data,expires_at) VALUES(?,?,?,?,?)`, id, uid, kind, b, time.Now().Add(5*time.Minute).Unix())
+	_, err := s.db.ExecContext(ctx, `INSERT INTO ceremonies(id,user_id,kind,data,expires_at) VALUES(?,?,?,?,?)`, id, uid, kind, webAuthnJSON{session}, time.Now().Add(5*time.Minute).Unix())
 	return err
 }
 func (s *Store) takeCeremony(ctx context.Context, id, uid, kind string) (webauthn.SessionData, error) {

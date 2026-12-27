@@ -498,7 +498,7 @@ func TestResetDemoUser(t *testing.T) {
 func TestIdentityTrialIndicatorsRequireServerCookie(t *testing.T) {
 	s, _, _ := newTestServer(t)
 	s.config.OIDCIssuer = "http://localhost:18084/realms/myscoutee-2fa-lab"
-	s.saml = &samlLab{}
+	s.saml = newSAMLLab()
 	issued := httptest.NewRecorder()
 	s.setIdentityTrial(issued, "oidc", true)
 	request := httptest.NewRequest(http.MethodGet, "http://localhost:18083/", nil)
@@ -526,10 +526,7 @@ func TestLocalKeycloakLogoutWithoutSecondConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := s.Store.seal(flow)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sealed := s.Store.seal(flow)
 	request := func(state string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "http://localhost:18083/lab/oidc/callback?error=login_required&state="+state, nil)
 		req.AddCookie(&http.Cookie{Name: oidcCookie, Value: base64.RawURLEncoding.EncodeToString(sealed)})

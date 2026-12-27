@@ -33,12 +33,13 @@ type Config struct {
 	SAMLIDPMetadataURL                                                                 string
 }
 type Server struct {
-	Store     *Store
-	config    Config
-	webauthn  *webauthn.WebAuthn
-	tokenHash [32]byte
-	now       func() time.Time
-	saml      *samlLab
+	Store          *Store
+	config         Config
+	webauthn       *webauthn.WebAuthn
+	tokenHash      [32]byte
+	now            func() time.Time
+	saml           *samlLab
+	encodeOIDCFlow func(oidcFlow) ([]byte, error)
 }
 
 var userIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:@-]{1,128}$`)
@@ -74,9 +75,11 @@ func NewServer(store *Store, c Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	server := &Server{Store: store, config: c, webauthn: wa, tokenHash: sha256.Sum256([]byte(c.Token)), now: time.Now}
+	server := &Server{Store: store, config: c, webauthn: wa, tokenHash: sha256.Sum256([]byte(c.Token)), now: time.Now,
+		encodeOIDCFlow: func(flow oidcFlow) ([]byte, error) { return json.Marshal(flow) },
+	}
 	if c.SAMLIDPMetadataURL != "" {
-		server.saml = &samlLab{}
+		server.saml = newSAMLLab()
 	}
 	return server, nil
 }
@@ -161,7 +164,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) < 4 || parts[0] != "v1" || parts[1] != "users" || !userIDPattern.MatchString(parts[2]) {
+	if len(parts) < 4 || parts[1] != "users" || !userIDPattern.MatchString(parts[2]) {
 		problem(w, 404, "not found")
 		return
 	}
@@ -285,51 +288,48 @@ func (s *Server) startTOTP(w http.ResponseWriter, r *http.Request, uid string) {
 		problem(w, 500, "enrollment failed")
 		return
 	}
-	sealed, err := s.Store.seal([]byte(key.Secret()))
-	if err != nil {
-		problem(w, 500, "enrollment failed")
-		return
-	}
+	sealed := s.Store.seal([]byte(key.Secret()))
 	if _, err = s.Store.db.ExecContext(r.Context(), `UPDATE users SET pending_secret=?,pending_at=? WHERE id=?`, sealed, time.Now().Unix(), uid); err != nil {
 		problem(w, 500, "storage error")
 		return
 	}
 	writeProvisioning(w, key)
 }
-func writeProvisioning(w http.ResponseWriter, key *otp.Key) {
+func encodeProvisioningQR(out io.Writer, key *otp.Key) error {
 	img, err := key.Image(200, 200)
 	if err != nil {
-		problem(w, 500, "QR generation failed")
-		return
+		return err
 	}
+	return png.Encode(out, img)
+}
+func writeProvisioning(w http.ResponseWriter, key *otp.Key) {
 	var out bytes.Buffer
-	if err = png.Encode(&out, img); err != nil {
+	if err := encodeProvisioningQR(&out, key); err != nil {
 		problem(w, 500, "QR generation failed")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"secret": key.Secret(), "otpauth_url": key.URL(), "qr_png_data_url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(out.Bytes()), "expires_in_seconds": 600})
 }
+func newHOTPKey(issuer, uid string) (*otp.Key, error) {
+	key, err := hotp.Generate(hotp.GenerateOpts{Issuer: issuer, AccountName: uid, SecretSize: 20, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1})
+	if err != nil {
+		return nil, err
+	}
+	// The library omits the HOTP counter, but authenticator provisioning requires it.
+	return otp.NewKeyFromURL(key.URL() + "&counter=0")
+}
+
 func (s *Server) startHOTP(w http.ResponseWriter, r *http.Request, uid string) {
 	if _, err := s.Store.ensureUser(r.Context(), uid); err != nil {
 		problem(w, 500, "storage error")
 		return
 	}
-	key, err := hotp.Generate(hotp.GenerateOpts{Issuer: s.config.RPName, AccountName: uid, SecretSize: 20, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1})
+	key, err := newHOTPKey(s.config.RPName, uid)
 	if err != nil {
 		problem(w, 500, "enrollment failed")
 		return
 	}
-	// The library omits the HOTP counter, but authenticator provisioning requires it.
-	key, err = otp.NewKeyFromURL(key.URL() + "&counter=0")
-	if err != nil {
-		problem(w, 500, "enrollment failed")
-		return
-	}
-	sealed, err := s.Store.seal([]byte(key.Secret()))
-	if err != nil {
-		problem(w, 500, "enrollment failed")
-		return
-	}
+	sealed := s.Store.seal([]byte(key.Secret()))
 	_, err = s.Store.db.ExecContext(r.Context(), `INSERT INTO hotp(user_id,pending_secret,pending_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET pending_secret=excluded.pending_secret,pending_at=excluded.pending_at`, uid, sealed, time.Now().Unix())
 	if err != nil {
 		problem(w, 500, "storage error")
@@ -389,11 +389,7 @@ func (s *Server) confirmHOTP(w http.ResponseWriter, r *http.Request, uid string)
 		problem(w, 400, "invalid code")
 		return
 	}
-	codes, err := newRecoveryCodes()
-	if err != nil {
-		problem(w, 500, "code generation failed")
-		return
-	}
+	codes := newRecoveryCodes()
 	if _, err = tx.ExecContext(r.Context(), `UPDATE hotp SET secret=pending_secret,pending_secret=NULL,pending_at=0,counter=? WHERE user_id=?`, acceptedCounter+1, uid); err != nil {
 		problem(w, 500, "storage error")
 		return
@@ -453,11 +449,7 @@ func (s *Server) confirmTOTP(w http.ResponseWriter, r *http.Request, uid string)
 		problem(w, 400, "invalid code")
 		return
 	}
-	codes, err := newRecoveryCodes()
-	if err != nil {
-		problem(w, 500, "code generation failed")
-		return
-	}
+	codes := newRecoveryCodes()
 	if _, err = tx.ExecContext(r.Context(), `UPDATE users SET totp_secret=pending_secret,pending_secret=NULL,pending_at=0,last_step=? WHERE id=?`, step, uid); err != nil {
 		problem(w, 500, "storage error")
 		return
@@ -654,17 +646,15 @@ func (s *Server) verifyRecovery(ctx context.Context, uid, code string) (bool, er
 func normalizeRecovery(code string) string {
 	return strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(code), "-", ""), " ", ""))
 }
-func newRecoveryCodes() ([]string, error) {
+func newRecoveryCodes() []string {
 	codes := make([]string, 10)
 	for i := range codes {
 		raw := make([]byte, 16)
-		if _, err := rand.Read(raw); err != nil {
-			return nil, err
-		}
+		rand.Read(raw)
 		hex := fmt.Sprintf("%X", raw)
 		codes[i] = hex[:8] + "-" + hex[8:16] + "-" + hex[16:24] + "-" + hex[24:]
 	}
-	return codes, nil
+	return codes
 }
 func replaceCodes(ctx context.Context, tx *sql.Tx, uid string, codes []string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id=?`, uid); err != nil {
@@ -678,11 +668,7 @@ func replaceCodes(ctx context.Context, tx *sql.Tx, uid string, codes []string) e
 	return nil
 }
 func (s *Server) rotateCodes(w http.ResponseWriter, r *http.Request, uid string) {
-	codes, err := newRecoveryCodes()
-	if err != nil {
-		problem(w, 500, "code generation failed")
-		return
-	}
+	codes := newRecoveryCodes()
 	tx, err := s.Store.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		problem(w, 500, "storage error")
@@ -742,11 +728,7 @@ func (s *Server) beginPasskey(w http.ResponseWriter, r *http.Request, uid, kind 
 		problem(w, 500, "ceremony failed")
 		return
 	}
-	id, err := randomID(24)
-	if err != nil {
-		problem(w, 500, "ceremony failed")
-		return
-	}
+	id := randomID(24)
 	if err = s.Store.saveCeremony(r.Context(), id, uid, kind, session); err != nil {
 		problem(w, 500, "storage error")
 		return

@@ -16,8 +16,21 @@ import (
 )
 
 type samlLab struct {
-	mu         sync.Mutex
-	middleware *samlsp.Middleware
+	mu               sync.Mutex
+	middleware       *samlsp.Middleware
+	generateKey      func() (*rsa.PrivateKey, error)
+	generateSerial   func() (*big.Int, error)
+	issueCertificate func(*x509.Certificate, *rsa.PrivateKey) ([]byte, error)
+}
+
+func newSAMLLab() *samlLab {
+	return &samlLab{
+		generateKey:    func() (*rsa.PrivateKey, error) { return rsa.GenerateKey(rand.Reader, 2048) },
+		generateSerial: func() (*big.Int, error) { return rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128)) },
+		issueCertificate: func(template *x509.Certificate, key *rsa.PrivateKey) ([]byte, error) {
+			return x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+		},
+	}
 }
 
 type hostOnlyTracker struct{ samlsp.CookieRequestTracker }
@@ -46,11 +59,11 @@ func (s *Server) samlMiddleware(r *http.Request) (*samlsp.Middleware, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := s.saml.generateKey()
 	if err != nil {
 		return nil, err
 	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	serial, err := s.saml.generateSerial()
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +71,7 @@ func (s *Server) samlMiddleware(r *http.Request) (*samlsp.Middleware, error) {
 		SerialNumber: serial, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(365 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, BasicConstraintsValid: true, IsCA: true,
 	}
-	certDER, err := x509.CreateCertificate(rand.Reader, certificateTemplate, certificateTemplate, &key.PublicKey, key)
+	certDER, err := s.saml.issueCertificate(certificateTemplate, key)
 	if err != nil {
 		return nil, err
 	}
@@ -70,10 +83,15 @@ func (s *Server) samlMiddleware(r *http.Request) (*samlsp.Middleware, error) {
 	if err != nil {
 		return nil, err
 	}
-	middleware, err := samlsp.New(samlsp.Options{
+	s.saml.middleware, err = configureLabSAML(samlsp.New(samlsp.Options{
 		URL: *base, Key: key, Certificate: cert, IDPMetadata: metadata,
 		DefaultRedirectURI: "/lab/saml/result", CookieSameSite: http.SameSiteLaxMode,
-	})
+	}))
+	return s.saml.middleware, err
+}
+
+// Keep both SAML cookies restricted to this host, even if the library defaults change.
+func configureLabSAML(middleware *samlsp.Middleware, err error) (*samlsp.Middleware, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +109,6 @@ func (s *Server) samlMiddleware(r *http.Request) (*samlsp.Middleware, error) {
 	}
 	middleware.RequestTracker = hostOnlyTracker{tracker}
 	middleware.OnError = func(w http.ResponseWriter, _ *http.Request, _ error) { problem(w, 400, "SAML response invalid") }
-	s.saml.middleware = middleware
 	return middleware, nil
 }
 

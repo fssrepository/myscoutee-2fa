@@ -109,27 +109,15 @@ func (s *Server) startOIDCFlow(w http.ResponseWriter, r *http.Request, purpose s
 		problem(w, 503, "identity provider unavailable")
 		return
 	}
-	state, err := randomID(24)
-	if err != nil {
-		problem(w, 500, "identity flow failed")
-		return
-	}
-	nonce, err := randomID(24)
-	if err != nil {
-		problem(w, 500, "identity flow failed")
-		return
-	}
+	state := randomID(24)
+	nonce := randomID(24)
 	flow := oidcFlow{State: state, Nonce: nonce, Verifier: oauth2.GenerateVerifier(), Purpose: purpose, Expires: time.Now().Add(5 * time.Minute).Unix()}
-	raw, err := json.Marshal(flow)
+	raw, err := s.encodeOIDCFlow(flow)
 	if err != nil {
 		problem(w, 500, "identity flow failed")
 		return
 	}
-	sealed, err := s.Store.seal(raw)
-	if err != nil {
-		problem(w, 500, "identity flow failed")
-		return
-	}
+	sealed := s.Store.seal(raw)
 	s.setOIDCCookie(w, base64.RawURLEncoding.EncodeToString(sealed), 300)
 	w.Header().Set("Cache-Control", "no-store")
 	options := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(flow.Verifier), oauth2.SetAuthURLParam("nonce", nonce)}

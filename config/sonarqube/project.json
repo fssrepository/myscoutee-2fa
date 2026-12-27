@@ -1,0 +1,6 @@
+{
+  "id": "2fa",
+  "modules": {
+    "runtime": "."
+  }
+}
