@@ -12,8 +12,8 @@ import (
 	"github.com/crewjam/saml/samlsp"
 )
 
-func TestIdentityProviderConfiguration(t *testing.T) {
-	base, _, _ := newTestServer(t)
+func TestComponentIdentityProviderConfiguration(t *testing.T) {
+	base := newComponentServer(t)
 	for _, tc := range []struct {
 		name, issuer, client, back, metadata string
 		valid                                bool
@@ -60,8 +60,8 @@ func TestIdentityProviderConfiguration(t *testing.T) {
 	}
 }
 
-func TestDemoOnlyUsesValidLocalSession(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentDemoOnlyUsesValidLocalSession(t *testing.T) {
+	s := newComponentServer(t)
 	s.now = func() time.Time { return time.Unix(100, 0) }
 	signed := func(payload string) string { return encoded([]byte(payload)) + "." + encoded(s.demoSignature(payload)) }
 	for _, v := range []string{"abc", "!.AA", "YQ.!", "YQ.YQ", signed("missing"), signed("invalid:nonce"), signed("110:!"), signed("110:YQ")} {
@@ -98,10 +98,10 @@ func TestDemoOnlyUsesValidLocalSession(t *testing.T) {
 	}
 }
 
-func TestOIDCDiscoveryUnavailableAndLogout(t *testing.T) {
+func TestComponentOIDCDiscoveryUnavailableAndLogout(t *testing.T) {
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/other", 302) }))
 	defer idp.Close()
-	s, _, _ := newTestServer(t)
+	s := newComponentServer(t)
 	s.config.OIDCIssuer, s.config.OIDCClientID = idp.URL, "local"
 	if rec := labRequest(s, "GET", "/lab/oidc/start"); rec.Code != 503 || rec.Header().Get("Set-Cookie") != "" {
 		t.Fatal("discovery redirect accepted", rec.Code)
@@ -145,8 +145,8 @@ type labSession struct {
 
 func (p labSession) GetSession(*http.Request) (samlsp.Session, error) { return p.result, nil }
 
-func TestSAMLResultRendersOnlySessionAttributes(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentSAMLResultRendersOnlySessionAttributes(t *testing.T) {
+	s := newComponentServer(t)
 	s.saml = newSAMLLab()
 	s.config.SAMLIDPMetadataURL = "%"
 	if rec := labRequest(s, "GET", "/lab/saml/metadata"); rec.Code != 503 {

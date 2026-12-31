@@ -26,7 +26,18 @@ func execFixture(t *testing.T, s *Server, stmt string, args ...any) {
 }
 func newFactorFixture(t *testing.T) *Server {
 	t.Helper()
-	s, _, _ := newTestServer(t)
+	return seedFactorUser(t, newComponentServer(t))
+}
+
+// The fault connector opens a second connection using pragma_database_list.
+func newFaultFixture(t *testing.T) *Server {
+	t.Helper()
+	s, _, _ := newFileServer(t)
+	return seedFactorUser(t, s)
+}
+
+func seedFactorUser(t *testing.T, s *Server) *Server {
+	t.Helper()
 	if _, err := s.Store.ensureUser(t.Context(), "alice"); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +64,7 @@ func wantStorageError(t *testing.T, s *Server, method, action string, payload an
 	}
 }
 
-func TestStoreOpenFailures(t *testing.T) {
+func TestComponentStoreOpenFailures(t *testing.T) {
 	dir := t.TempDir()
 	key := make([]byte, 32)
 	for _, size := range []int{0, 16, 24, 31, 33} {
@@ -86,7 +97,7 @@ func TestStoreOpenFailures(t *testing.T) {
 		})
 	}
 	for _, stmt := range []string{"DROP TABLE meta; CREATE TABLE meta (k text primary key)", "UPDATE meta SET v=? WHERE k='key_check'"} {
-		s, path, k := newTestServer(t)
+		s, path, k := newFileServer(t)
 		if strings.Contains(stmt, "?") {
 			wrong := s.Store.seal([]byte("unexpected format"))
 			execFixture(t, s, stmt, wrong)
@@ -103,7 +114,7 @@ func TestStoreOpenFailures(t *testing.T) {
 	}
 }
 
-func TestFactorStorageFailureResponses(t *testing.T) {
+func TestComponentFactorStorageFailureResponses(t *testing.T) {
 	for _, tc := range []struct{ name, stmt, method, action string }{
 		{"factor lookup", "DROP TABLE hotp", "GET", "factors"},
 		{"passkeys", "DROP TABLE credentials", "GET", "factors"},
@@ -124,10 +135,10 @@ func TestFactorStorageFailureResponses(t *testing.T) {
 	}
 }
 
-func TestResetDemoFailureDoesNotClearSession(t *testing.T) {
+func TestComponentResetDemoFailureDoesNotClearSession(t *testing.T) {
 	for _, op := range []string{"closed", "DELETE ON users", "DELETE ON attempts", "commit"} {
 		t.Run(op, func(t *testing.T) {
-			s, _, _ := newTestServer(t)
+			s := newComponentServer(t)
 			if _, err := s.Store.ensureUser(t.Context(), "demo"); err != nil {
 				t.Fatal(err)
 			}
@@ -154,7 +165,7 @@ func TestResetDemoFailureDoesNotClearSession(t *testing.T) {
 	}
 }
 
-func TestEnrollmentPersistenceFailures(t *testing.T) {
+func TestComponentEnrollmentPersistenceFailures(t *testing.T) {
 	for _, method := range []string{"totp", "hotp"} {
 		for _, failure := range []string{"unreadable", "missing secret", "invalid data", "write", "recovery delete", "recovery insert", "commit"} {
 			t.Run(method+"/"+failure, func(t *testing.T) {
@@ -208,11 +219,11 @@ func TestEnrollmentPersistenceFailures(t *testing.T) {
 	}
 }
 
-func TestFactorVerificationRequiresCommittedCounter(t *testing.T) {
+func TestComponentFactorVerificationRequiresCommittedCounter(t *testing.T) {
 	for _, method := range []string{"totp", "hotp"} {
 		for _, failure := range []string{"data", "counter", "write", "lost update", "unknown count", "cancel"} {
 			t.Run(method+"/"+failure, func(t *testing.T) {
-				s := newFactorFixture(t)
+				s := newFaultFixture(t)
 				now := time.Unix(1760000000, 0)
 				s.now = func() time.Time { return now }
 				const secret = "JBSWY3DPEHPK3PXP"
@@ -265,7 +276,7 @@ func TestFactorVerificationRequiresCommittedCounter(t *testing.T) {
 	}
 }
 
-func TestAttemptAndRecoveryWriteErrors(t *testing.T) {
+func TestComponentAttemptAndRecoveryWriteErrors(t *testing.T) {
 	for _, stmt := range []string{"DROP TABLE attempts", "CREATE TRIGGER broken BEFORE INSERT ON attempts BEGIN SELECT RAISE(ABORT,'fail'); END", "DROP TABLE recovery_codes"} {
 		s := newFactorFixture(t)
 		execFixture(t, s, stmt)
@@ -276,7 +287,7 @@ func TestAttemptAndRecoveryWriteErrors(t *testing.T) {
 	}
 }
 
-func TestRecoveryCodesAndPasskeyDeletion(t *testing.T) {
+func TestComponentRecoveryCodesAndPasskeyDeletion(t *testing.T) {
 	for _, scenario := range []string{"active totp", "active hotp", "factor lookup", "delete codes", "delete commit", "rotation commit"} {
 		t.Run(scenario, func(t *testing.T) {
 			s := newFactorFixture(t)
@@ -317,7 +328,7 @@ func TestRecoveryCodesAndPasskeyDeletion(t *testing.T) {
 	}
 }
 
-func TestCredentialAndCeremonyStorage(t *testing.T) {
+func TestComponentCredentialAndCeremonyStorage(t *testing.T) {
 	for _, failure := range []string{"expired", "delete", "commit", "cancel", "damaged", "missing table"} {
 		t.Run(failure, func(t *testing.T) {
 			s := newFactorFixture(t)
@@ -363,7 +374,7 @@ func TestCredentialAndCeremonyStorage(t *testing.T) {
 	}
 }
 
-func TestStoredCredentialRejectsInvalidSQLiteTypes(t *testing.T) {
+func TestComponentStoredCredentialRejectsInvalidSQLiteTypes(t *testing.T) {
 	s := newFactorFixture(t)
 	execFixture(t, s, "INSERT INTO credentials VALUES ('test','alice',?,1)", `{"id":"AQ=="}`)
 	u, err := s.Store.loadUser(t.Context(), "alice")
@@ -447,10 +458,10 @@ func useFaultySQLite(t *testing.T, s *Server, fault sqliteFault) {
 	t.Cleanup(func() { s.Store.db = original; db.Close() })
 }
 
-func TestFactorConfirmationCannotSkipStorageAcknowledgement(t *testing.T) {
+func TestComponentFactorConfirmationCannotSkipStorageAcknowledgement(t *testing.T) {
 	for _, method := range []string{"totp", "hotp"} {
 		t.Run(method, func(t *testing.T) {
-			s := newFactorFixture(t)
+			s := newFaultFixture(t)
 			useFaultySQLite(t, s, failedConfirmation)
 			wantStorageError(t, s, "POST", method+"/confirm", map[string]string{"code": "123456"})
 			var count int
@@ -460,12 +471,12 @@ func TestFactorConfirmationCannotSkipStorageAcknowledgement(t *testing.T) {
 		})
 	}
 	t.Run("interrupted credential list", func(t *testing.T) {
-		s := newFactorFixture(t)
+		s := newFaultFixture(t)
 		useFaultySQLite(t, s, lostCursor)
 		wantStorageError(t, s, "GET", "factors", nil)
 	})
 	t.Run("unavailable credential update count", func(t *testing.T) {
-		s := newFactorFixture(t)
+		s := newFaultFixture(t)
 		credential := &webauthn.Credential{ID: []byte("test")}
 		if err := s.Store.saveCredential(t.Context(), "alice", credential, true); err != nil {
 			t.Fatal(err)

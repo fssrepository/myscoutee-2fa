@@ -13,8 +13,8 @@ import (
 	"github.com/pquerna/otp/totp"
 )
 
-func TestServerConfigurationAndDemoRoutes(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentServerConfigurationAndDemoRoutes(t *testing.T) {
+	s := newComponentServer(t)
 	for _, tc := range []struct {
 		name   string
 		change func(*Config)
@@ -63,8 +63,8 @@ func TestServerConfigurationAndDemoRoutes(t *testing.T) {
 	}
 }
 
-func TestFactorInputValidation(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentFactorInputValidation(t *testing.T) {
+	s := newComponentServer(t)
 	for _, tc := range []struct {
 		path, body string
 		status     int
@@ -95,10 +95,10 @@ func TestFactorInputValidation(t *testing.T) {
 	}
 }
 
-func TestFactorExpiryAndAttemptWindow(t *testing.T) {
+func TestComponentFactorExpiryAndAttemptWindow(t *testing.T) {
 	for _, method := range []string{"totp", "hotp"} {
 		t.Run(method, func(t *testing.T) {
-			s, _, _ := newTestServer(t)
+			s := newComponentServer(t)
 			path := "/v1/users/alice/"
 			payload := map[string]string{"code": "123456", "method": method}
 			code, data := call(t, s, "POST", path+"verify", payload, true, "")
@@ -138,8 +138,8 @@ func TestFactorExpiryAndAttemptWindow(t *testing.T) {
 	}
 }
 
-func TestRecoveryCodeRotationIsAtomicAndBoundToLastFactor(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentRecoveryCodeRotationIsAtomicAndBoundToLastFactor(t *testing.T) {
+	s := newComponentServer(t)
 	for _, id := range []string{"alice", "bob"} {
 		if _, err := s.Store.ensureUser(t.Context(), id); err != nil {
 			t.Fatal(err)
@@ -184,8 +184,8 @@ func TestRecoveryCodeRotationIsAtomicAndBoundToLastFactor(t *testing.T) {
 	}
 }
 
-func TestStorageUnavailableDoesNotReportSuccess(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentStorageUnavailableDoesNotReportSuccess(t *testing.T) {
+	s := newComponentServer(t)
 	if err := s.Store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestStorageUnavailableDoesNotReportSuccess(t *testing.T) {
 		}
 	}
 }
-func TestEnrollmentAndPasskeyInputFailures(t *testing.T) {
+func TestComponentEnrollmentAndPasskeyInputFailures(t *testing.T) {
 	s := newFactorFixture(t)
 	for _, method := range []string{"totp", "hotp"} {
 		code, body := call(t, s, "POST", "/v1/users/alice/"+method+"/confirm", nil, true, "")

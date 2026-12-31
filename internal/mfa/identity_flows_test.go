@@ -34,7 +34,7 @@ func labRequest(s *Server, method, path string, cookies ...*http.Cookie) *httpte
 
 // Serve discovery, key discovery and token exchange on loopback. Keep the public
 // issuer in both the redirect and the signed ID token, as in the Keycloak lab.
-func TestOIDCDiscoveryAndCallback(t *testing.T) {
+func TestComponentOIDCDiscoveryAndCallback(t *testing.T) {
 	const issuer = "http://localhost:18084/realms/myscoutee-2fa-lab"
 	const clientID = "myscoutee-2fa-lab"
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -94,7 +94,7 @@ func TestOIDCDiscoveryAndCallback(t *testing.T) {
 		}
 	}))
 	defer idp.Close()
-	base, _, _ := newTestServer(t)
+	base := newComponentServer(t)
 	cfg := base.config
 	cfg.OIDCIssuer, cfg.OIDCClientID, cfg.OIDCRedirectURL, cfg.OIDCBackchannelOrigin = issuer, clientID, cfg.RPOrigin+"/lab/oidc/callback", idp.URL
 	s, err := NewServer(base.Store, cfg)
@@ -165,8 +165,8 @@ func TestOIDCDiscoveryAndCallback(t *testing.T) {
 	}
 }
 
-func TestOIDCRejectsMissingOrExpiredFlow(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentOIDCRejectsMissingOrExpiredFlow(t *testing.T) {
+	s := newComponentServer(t)
 	s.config.OIDCIssuer, s.config.OIDCClientID = "https://issuer.invalid", "client"
 	for _, tc := range []struct{ name, value string }{
 		{"missing", ""}, {"invalid encoding", "!"}, {"invalid envelope", "Zg"}, {"expired", `{"state":"expected","purpose":"signin","expires":1}`},
@@ -195,7 +195,7 @@ func TestOIDCRejectsMissingOrExpiredFlow(t *testing.T) {
 	}
 }
 
-func TestSAMLMetadataAndRequestTracking(t *testing.T) {
+func TestComponentSAMLMetadataAndRequestTracking(t *testing.T) {
 	var calls atomic.Int32
 	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if calls.Add(1) == 1 {
@@ -213,7 +213,7 @@ func TestSAMLMetadataAndRequestTracking(t *testing.T) {
 </IDPSSODescriptor></EntityDescriptor>`)
 	}))
 	defer idp.Close()
-	base, _, _ := newTestServer(t)
+	base := newComponentServer(t)
 	cfg := base.config
 	cfg.SAMLIDPMetadataURL = idp.URL
 	s, err := NewServer(base.Store, cfg)

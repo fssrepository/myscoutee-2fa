@@ -66,6 +66,10 @@ func OpenStore(path string, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	return initializeStore(db, aead)
+}
+
+func initializeStore(db *sql.DB, aead cipher.AEAD) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, aead: aead}
 	for _, q := range []string{
@@ -78,13 +82,13 @@ func OpenStore(path string, key []byte) (*Store, error) {
 		`CREATE TABLE IF NOT EXISTS ceremonies (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, data BLOB NOT NULL, expires_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS attempts (user_id TEXT PRIMARY KEY, started_at INTEGER NOT NULL, count INTEGER NOT NULL)`,
 	} {
-		if _, err = db.Exec(q); err != nil {
+		if _, err := db.Exec(q); err != nil {
 			db.Close()
 			return nil, err
 		}
 	}
 	var sentinel []byte
-	err = db.QueryRow(`SELECT v FROM meta WHERE k='key_check'`).Scan(&sentinel)
+	err := db.QueryRow(`SELECT v FROM meta WHERE k='key_check'`).Scan(&sentinel)
 	if errors.Is(err, sql.ErrNoRows) {
 		sentinel = s.seal([]byte("myscoutee-2fa"))
 		_, err = db.Exec(`INSERT INTO meta(k,v) VALUES('key_check',?)`, sentinel)

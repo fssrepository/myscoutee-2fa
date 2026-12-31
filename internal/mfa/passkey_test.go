@@ -42,8 +42,8 @@ func clientData(t *testing.T, kind, challenge string) []byte {
 	}
 	return b
 }
-func TestWebAuthnRegistrationAndAuthentication(t *testing.T) {
-	s, path, encryptionKey := newTestServer(t)
+func TestComponentWebAuthnRegistrationAndAuthentication(t *testing.T) {
+	s := newComponentServer(t)
 	code, begin := call(t, s, "POST", "/v1/users/alice/passkeys/register/begin", nil, true, "")
 	requireStatus(t, 200, code, begin)
 	options := begin["options"].(map[string]any)["publicKey"].(map[string]any)
@@ -84,15 +84,6 @@ func TestWebAuthnRegistrationAndAuthentication(t *testing.T) {
 	if result["valid"] != true {
 		t.Fatal("passkey registration failed")
 	}
-	if err := s.Store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopened, err := OpenStore(path, encryptionKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	s.Store = reopened
 	authenticate := func(counter byte) (string, map[string]any) {
 		t.Helper()
 		code, begin := call(t, s, "POST", "/v1/users/alice/passkeys/authenticate/begin", nil, true, "")

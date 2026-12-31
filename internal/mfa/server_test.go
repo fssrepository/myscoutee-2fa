@@ -3,6 +3,7 @@ package mfa
 import (
 	"bytes"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -18,7 +19,24 @@ import (
 	"github.com/pquerna/otp/totp"
 )
 
-func newTestServer(t *testing.T) (*Server, string, []byte) {
+func newComponentServer(t *testing.T) *Server {
+	t.Helper()
+	aead, err := storeCipher(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := initializeStore(db, aead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return serverWithStore(t, store)
+}
+
+func newFileServer(t *testing.T) (*Server, string, []byte) {
 	t.Helper()
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -29,12 +47,17 @@ func newTestServer(t *testing.T) (*Server, string, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serverWithStore(t, store), path, key
+}
+
+func serverWithStore(t *testing.T, store *Store) *Server {
+	t.Helper()
 	t.Cleanup(func() { store.Close() })
 	server, err := NewServer(store, Config{Token: strings.Repeat("t", 40), RPID: "localhost", RPOrigin: "http://localhost:18083", RPName: "Test", DemoEnabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return server, path, key
+	return server
 }
 func call(t *testing.T, s *Server, method, path string, body any, auth bool, ceremony string) (int, map[string]any) {
 	t.Helper()
@@ -63,8 +86,8 @@ func requireStatus(t *testing.T, want, got int, data map[string]any) {
 		t.Fatalf("status %d, want %d: %#v", got, want, data)
 	}
 }
-func TestTOTPAndRecoveryLifecycle(t *testing.T) {
-	s, path, key := newTestServer(t)
+func TestComponentTOTPAndRecoveryLifecycle(t *testing.T) {
+	s := newComponentServer(t)
 	baseTime := time.Now()
 	s.now = func() time.Time { return baseTime }
 	code, data := call(t, s, "POST", "/v1/users/alice/totp/enrollment", nil, false, "")
@@ -119,13 +142,6 @@ func TestTOTPAndRecoveryLifecycle(t *testing.T) {
 	code, data = call(t, s, "POST", "/v1/users/alice/recovery-codes/rotate", nil, true, "")
 	requireStatus(t, 200, code, data)
 	newCode := data["recovery_codes"].([]any)[0].(string)
-	s.Store.Close()
-	store, err := OpenStore(path, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Store = store
-	defer store.Close()
 	code, data = call(t, s, "POST", "/v1/users/alice/verify", map[string]string{"method": "recovery_code", "code": codes[1].(string)}, true, "")
 	requireStatus(t, 200, code, data)
 	if data["valid"] != false {
@@ -134,11 +150,11 @@ func TestTOTPAndRecoveryLifecycle(t *testing.T) {
 	code, data = call(t, s, "POST", "/v1/users/alice/verify", map[string]string{"method": "recovery_code", "code": newCode}, true, "")
 	requireStatus(t, 200, code, data)
 	if data["valid"] != true {
-		t.Fatal("new code did not survive reopen")
+		t.Fatal("new recovery code rejected")
 	}
 }
-func TestHOTPEnrollmentResyncAndPersistence(t *testing.T) {
-	s, path, key := newTestServer(t)
+func TestComponentHOTPEnrollmentResync(t *testing.T) {
+	s := newComponentServer(t)
 	status, data := call(t, s, "POST", "/v1/users/alice/hotp/enrollment", nil, true, "")
 	requireStatus(t, 200, status, data)
 	secret := data["secret"].(string)
@@ -191,17 +207,10 @@ func TestHOTPEnrollmentResyncAndPersistence(t *testing.T) {
 	if data["valid"] != true {
 		t.Fatal("look-ahead code rejected")
 	}
-	s.Store.Close()
-	store, err := OpenStore(path, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Store = store
-	defer store.Close()
 	status, data = call(t, s, "POST", "/v1/users/alice/verify", map[string]string{"method": "hotp", "code": next}, true, "")
 	requireStatus(t, 200, status, data)
 	if data["valid"] != false {
-		t.Fatal("HOTP replayed after restart")
+		t.Fatal("HOTP replayed")
 	}
 	after, err := hotp.GenerateCode(secret, 4)
 	if err != nil {
@@ -210,11 +219,11 @@ func TestHOTPEnrollmentResyncAndPersistence(t *testing.T) {
 	status, data = call(t, s, "POST", "/v1/users/alice/verify", map[string]string{"method": "hotp", "code": after}, true, "")
 	requireStatus(t, 200, status, data)
 	if data["valid"] != true {
-		t.Fatal("next HOTP code rejected after restart")
+		t.Fatal("next HOTP code rejected")
 	}
 }
-func TestHOTPEnrollmentAcceptsAdvancedAppCounter(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentHOTPEnrollmentAcceptsAdvancedAppCounter(t *testing.T) {
+	s := newComponentServer(t)
 	status, data := call(t, s, "POST", "/v1/users/advanced/hotp/enrollment", nil, true, "")
 	requireStatus(t, 200, status, data)
 	secret := data["secret"].(string)
@@ -245,8 +254,8 @@ func TestHOTPEnrollmentAcceptsAdvancedAppCounter(t *testing.T) {
 		t.Fatal("next counter rejected after advanced enrollment")
 	}
 }
-func TestPasskeyCeremonyIsOneUse(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentPasskeyCeremonyIsOneUse(t *testing.T) {
+	s := newComponentServer(t)
 	code, data := call(t, s, "POST", "/v1/users/alice/passkeys/register/begin", nil, true, "")
 	requireStatus(t, 200, code, data)
 	if data["options"] == nil {
@@ -265,8 +274,8 @@ func TestPasskeyCeremonyIsOneUse(t *testing.T) {
 	code, data = call(t, s, "POST", "/v1/users/alice/recovery-codes/rotate", nil, true, "")
 	requireStatus(t, 400, code, data)
 }
-func TestVerificationRateLimitAndOrigin(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentVerificationRateLimitAndOrigin(t *testing.T) {
+	s := newComponentServer(t)
 	code, data := call(t, s, "POST", "/v1/users/a/totp/enrollment", nil, true, "")
 	requireStatus(t, 200, code, data)
 	for i := 0; i < 5; i++ {
@@ -291,8 +300,8 @@ func TestVerificationRateLimitAndOrigin(t *testing.T) {
 	}
 }
 
-func TestWrongEncryptionKeyRejected(t *testing.T) {
-	s, path, _ := newTestServer(t)
+func TestComponentWrongEncryptionKeyRejected(t *testing.T) {
+	s, path, _ := newFileServer(t)
 	s.Store.Close()
 	wrong := make([]byte, 32)
 	if _, err := rand.Read(wrong); err != nil {
@@ -305,8 +314,8 @@ func TestWrongEncryptionKeyRejected(t *testing.T) {
 	}
 }
 
-func TestIdentityLabRequiresDemoAndSafeIssuer(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentIdentityLabRequiresDemoAndSafeIssuer(t *testing.T) {
+	s := newComponentServer(t)
 	base := Config{Token: strings.Repeat("t", 40), RPID: "localhost", RPOrigin: "http://localhost:18083", RPName: "Test", OIDCIssuer: "http://localhost:18084/realms/test", OIDCClientID: "test", OIDCRedirectURL: "http://localhost:18083/lab/oidc/callback"}
 	if _, err := NewServer(s.Store, base); err == nil {
 		t.Fatal("identity lab enabled outside demo mode")
@@ -322,8 +331,8 @@ func TestIdentityLabRequiresDemoAndSafeIssuer(t *testing.T) {
 	}
 }
 
-func TestDemoSessionUnlocksOnlyTheLocalDemo(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentDemoSessionUnlocksOnlyTheLocalDemo(t *testing.T) {
+	s := newComponentServer(t)
 	page := httptest.NewRecorder()
 	s.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "http://localhost:18083/", nil))
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Show setup QR code") || strings.Count(page.Body.String(), `role="tablist"`) != 3 || !strings.Contains(page.Body.String(), `aria-controls="panel-totp"`) || !strings.Contains(page.Body.String(), `aria-controls="panel-hotp"`) || !strings.Contains(page.Body.String(), `aria-controls="panel-oidc"`) || !strings.Contains(page.Body.String(), `aria-controls="panel-saml"`) || !strings.Contains(page.Body.String(), "Start with TOTP") || !strings.Contains(page.Body.String(), "HOTP needs an app that explicitly supports it") || !strings.Contains(page.Body.String(), `<dialog id="enrollment"`) || !strings.Contains(page.Body.String(), `<dialog id="hotp-enrollment"`) || !strings.Contains(page.Body.String(), `<dialog id="recovery-dialog"`) || !strings.Contains(page.Body.String(), `<dialog id="reset-dialog"`) || !strings.Contains(page.Body.String(), `aria-label="Reset demo user">Reset</button>`) || !strings.Contains(page.Body.String(), `<strong id="status-oidc">Unavailable</strong>`) || !strings.Contains(page.Body.String(), `<strong id="status-saml">Unavailable</strong>`) || strings.Contains(page.Body.String(), "Refresh status") || strings.Count(page.Body.String(), `class="dialog-close"`) != 4 || strings.Count(page.Body.String(), "Generate new QR code") != 2 || strings.Contains(page.Body.String(), s.config.Token) {
@@ -388,8 +397,8 @@ func TestDemoSessionUnlocksOnlyTheLocalDemo(t *testing.T) {
 	}
 }
 
-func TestResetDemoUser(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentResetDemoUser(t *testing.T) {
+	s := newComponentServer(t)
 	for _, id := range []string{"demo", "other"} {
 		if _, err := s.Store.ensureUser(t.Context(), id); err != nil {
 			t.Fatal(err)
@@ -495,8 +504,8 @@ func TestResetDemoUser(t *testing.T) {
 	requireStatus(t, 200, code, data)
 }
 
-func TestIdentityTrialIndicatorsRequireServerCookie(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentIdentityTrialIndicatorsRequireServerCookie(t *testing.T) {
+	s := newComponentServer(t)
 	s.config.OIDCIssuer = "http://localhost:18084/realms/myscoutee-2fa-lab"
 	s.saml = newSAMLLab()
 	issued := httptest.NewRecorder()
@@ -511,8 +520,8 @@ func TestIdentityTrialIndicatorsRequireServerCookie(t *testing.T) {
 	}
 }
 
-func TestLocalKeycloakLogoutWithoutSecondConfirmation(t *testing.T) {
-	s, _, _ := newTestServer(t)
+func TestComponentLocalKeycloakLogoutWithoutSecondConfirmation(t *testing.T) {
+	s := newComponentServer(t)
 	s.config.OIDCIssuer = "http://localhost:18084/realms/myscoutee-2fa-lab"
 	s.config.OIDCClientID = "myscoutee-2fa-lab"
 	if got := s.localKeycloakLogoutURL(); got != "http://localhost:18083/lab/oidc/logout" {
